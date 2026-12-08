@@ -24,6 +24,29 @@ Kao treći parametar konstruktora treba se postaviti `TLS` umjesto `SSL`. Ako bi
 
     $fis = new Fiskalizacija("./path/to/certificate.pfx", "password", "TLS", true);
 
+### Provjera CIS-a
+
+Od verzije 1.0.11 `sendSoap()` prihvaća samo poslužitelj čiji je certifikat izdao FINA.
+Biblioteka ne čuva certifikat `cis.porezna-uprava.hr`, nego FINA-ine izdavatelje, u
+`resources/ca/fina-production.pem` (Fina Root CA, Fina RDC 2020 i Fina RDC 2025) i
+`resources/ca/fina-demo.pem` za testnu okolinu. Zamjena certifikata na CIS-u zato ne traži
+novu verziju, osim ako novi certifikat izda FINA-in izdavatelj kojeg ovdje nema. Sistemski
+izdavatelji se ne koriste.
+
+Ako se to dogodi, svaki zahtjev pada s cURL greškom 60 (`TransportException`, nije
+poslano ništa) dok nova verzija ne doda izdavatelja. Do tada se provjera može isključiti:
+
+    $fis->disableServerVerification();
+
+Tada se prihvaća bilo koji certifikat s imenom CIS-a, pa i lažni. Uključite provjeru čim
+izađe verzija s novim izdavateljem.
+
+Odgovor CIS-a nosi elektronički potpis certifikata `fiskalcis`. `sendSoap()` ga provjerava
+i rezultat vraća uz JIR, ali odgovor nikad ne odbija zbog njega, jer je CIS račun već
+zaprimio:
+
+    $res['signature'];  // ['verified' => true, 'problem' => null]
+                        // ili ['verified' => false, 'problem' => 'the reply was changed after it was signed']
 
 ```php
 

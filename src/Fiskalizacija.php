@@ -32,6 +32,21 @@ class Fiskalizacija
     /** Seconds allowed to establish the connection. Failing to connect is cheap to retry. */
     public const DEFAULT_CONNECT_TIMEOUT = 10;
 
+    /**
+     * The directory of FINA's CA bundles, which holds no hashed certificate files. It is
+     * passed as curl's CA directory so that only the bundle is trusted; see curlOptions().
+     */
+    public const CA_DIRECTORY = __DIR__ . '/../resources/ca';
+
+    /** FINA's production CAs: the issuers of cis.porezna-uprava.hr and fiskalcis. */
+    public const PRODUCTION_CA_FILE = self::CA_DIRECTORY . '/fina-production.pem';
+
+    /** FINA's demo CAs: the issuers of cistest.apis-it.hr and fiskalcistest. */
+    public const DEMO_CA_FILE = self::CA_DIRECTORY . '/fina-demo.pem';
+
+    /** The tax administration's OIB, which the production fiskalcis certificate carries. */
+    public const TAX_ADMINISTRATION_ORGANIZATION_ID = 'HR18683136487';
+
     public array $certificate;
     private string $security;
     private string $url = "https://cis.porezna-uprava.hr:8449/FiskalizacijaService";
@@ -40,11 +55,16 @@ class Fiskalizacija
     private int $timeout = self::DEFAULT_TIMEOUT;
     public ?string $signedInfoSignature = null;
     private int $connectTimeout = self::DEFAULT_CONNECT_TIMEOUT;
+    private string $caFile = self::PRODUCTION_CA_FILE;
+    private bool $verifyServer = true;
+    private bool $demo = false;
 
     public function __construct($path, $pass, $security = 'SSL', $demo = false)
     {
         if ($demo == true) {
             $this->url = "https://cistest.apis-it.hr:8449/FiskalizacijaServiceTest";
+            $this->caFile = self::DEMO_CA_FILE;
+            $this->demo = true;
         }
         $this->setCertificate($path, $pass);
         $this->privateKeyResource = openssl_pkey_get_private($this->certificate['pkey'], $pass);
@@ -215,12 +235,27 @@ class Fiskalizacija
     }
 
     /**
+     * Stop checking that CIS's server certificate was issued by FINA. This is how every
+     * release before 1.0.11 connected: curl then accepts any certificate that names the CIS
+     * host, a self-signed one included, so anyone on the network path can answer in CIS's
+     * place and hand back a JIR the tax administration never issued.
+     *
+     * It exists for one case: CIS presenting a certificate from a CA that this release does
+     * not ship. Every request then fails, and nothing is fiscalized until a release adds the
+     * CA. Turn verification back on with that release.
+     */
+    public function disableServerVerification(): void
+    {
+        $this->verifyServer = false;
+    }
+
+    /**
      * The curl options for one CIS request. Separate from sendSoap() so the transport
      * settings can be asserted without making a network call.
      */
     public function curlOptions($payload): array
     {
-        return array(
+        $options = array(
             CURLOPT_URL => $this->url,
             CURLOPT_CONNECTTIMEOUT => $this->connectTimeout,
             CURLOPT_TIMEOUT => $this->timeout,
@@ -228,9 +263,19 @@ class Fiskalizacija
             CURLOPT_POST => true,
             CURLOPT_POSTFIELDS => $payload,
             CURLOPT_SSL_VERIFYHOST => 2,
-            CURLOPT_SSL_VERIFYPEER => false,
-            //CURLOPT_CAINFO => './tests/democacert.cer.pem',
+            CURLOPT_SSL_VERIFYPEER => $this->verifyServer,
         );
+
+        if ($this->verifyServer) {
+            // FINA's CAs and nothing else. CAINFO alone is not enough: curl also reads its
+            // default CA directory (/etc/ssl/certs on Debian and Ubuntu), so any public CA
+            // could vouch for the CIS host. CA_DIRECTORY holds no hashed certificate files,
+            // so passing it as the directory replaces that default with nothing.
+            $options[CURLOPT_CAINFO] = $this->caFile;
+            $options[CURLOPT_CAPATH] = self::CA_DIRECTORY;
+        }
+
+        return $options;
     }
 
     public function sendSoap($payload)
@@ -282,12 +327,22 @@ class Fiskalizacija
             $uuid = $DOMResponse->getElementsByTagName('IdPoruke')->item(0)->nodeValue;
             $dateTime = $DOMResponse->getElementsByTagName('DatumVrijeme')->item(0)->nodeValue;
             $jir = $DOMResponse->getElementsByTagName('Jir')->item(0)->nodeValue;
+
+            // Reported, never enforced. CIS has recorded the receipt by the time this reply
+            // exists, so a caller that discarded the JIR over a failed check and sent the
+            // receipt again would get a second JIR for it. See ReplySignature.
+            $signatureProblem = $this->replySignature()->check($DOMResponse, time());
+
             return [
                 'header' => [
                     'uuid' => $uuid,
                     'dateTime' => $dateTime,
                 ],
-                'jir' => $jir
+                'jir' => $jir,
+                'signature' => [
+                    'verified' => $signatureProblem === null,
+                    'problem' => $signatureProblem,
+                ],
             ];
         } else {
 
@@ -306,5 +361,20 @@ class Fiskalizacija
     public function getUrl()
     {
         return $this->url;
+    }
+
+    /**
+     * Built for each reply rather than in the constructor, so an instance created without
+     * running the constructor, as a test double often is, still parses replies.
+     */
+    private function replySignature(): ReplySignature
+    {
+        if ($this->demo) {
+            // Only the name is checked in demo mode: which organization FINA's demo
+            // fiskalcistest certificate names has not been checked against a real one.
+            return new ReplySignature(self::DEMO_CA_FILE, 'fiskalcistest', null);
+        }
+
+        return new ReplySignature(self::PRODUCTION_CA_FILE, 'fiskalcis', self::TAX_ADMINISTRATION_ORGANIZATION_ID);
     }
 }
